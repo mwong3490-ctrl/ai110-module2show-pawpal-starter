@@ -7,9 +7,12 @@ across pets instead of being double-counted.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import date, time
+from dataclasses import dataclass, field, replace
+from datetime import date, time, timedelta
 from enum import Enum
+
+# Days until a recurring task is due again after it's fully done (0 = never).
+RECURRENCE_DAYS = {"daily": 1, "weekly": 7, "once": 0}
 
 
 # ---------------------------------------------------------------------------
@@ -58,19 +61,31 @@ class Task:
     preferred_time: time | str | None = None
     frequency: int = 1  # occurrences per day, e.g. feeding twice daily
     description: str = ""
+    recurrence: str = "daily"  # "daily", "weekly", or "once"
+    due_date: date | str | None = None  # first day the task is due; None = now
     # Completion is tracked per occurrence and stamped with the day it happened,
     # so a task completed yesterday automatically counts as pending today.
     completed_count: int = 0
     last_completed: date | None = None
+    # Set when a daily/weekly task is finished and a new instance has been
+    # created for its next occurrence; this instance is then a record of what
+    # was done that day and is no longer scheduled.
+    superseded: bool = False
+    next_instance: Task | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate duration and frequency, and parse preferred_time strings."""
+        """Validate fields and parse preferred_time / due_date strings."""
         if self.duration_minutes <= 0:
             raise ValueError(f"Task '{self.title}': duration must be positive")
         if self.frequency < 1:
             raise ValueError(f"Task '{self.title}': frequency must be >= 1")
+        if self.recurrence not in RECURRENCE_DAYS:
+            raise ValueError(f"Task '{self.title}': recurrence must be one of "
+                             f"{', '.join(RECURRENCE_DAYS)}")
         if self.preferred_time is not None:
             self.preferred_time = parse_time(self.preferred_time)
+        if isinstance(self.due_date, str):
+            self.due_date = date.fromisoformat(self.due_date)
 
     def priority_score(self) -> int:
         """Return a numeric score used to rank tasks (higher = more important)."""
@@ -94,28 +109,97 @@ class Task:
         """True if all of today's occurrences are done."""
         return self.is_complete()
 
-    def mark_complete(self, day: date | None = None) -> None:
-        """Record one completed occurrence on the given day (default today)."""
+    def is_due_on(self, day: date | None = None) -> bool:
+        """True if the task belongs on the given day's plan.
+
+        A task is due from its due_date onward, so a missed weekly task stays
+        due (overdue) until it is done. Once an instance is finished for good
+        (a one-off task, or a recurring one that handed over to its next
+        instance) it only belongs to the day it was completed.
+        """
         day = day or date.today()
+        if self.due_date is not None and day < self.due_date:
+            return False
+        if self.is_finished():
+            return day == self.last_completed  # still shown as done that day
+        return True
+
+    def is_finished(self) -> bool:
+        """True if this instance will never be due again: a completed one-off
+        task, or a recurring task replaced by its next instance."""
+        if self.superseded:
+            return True
+        return (self.recurrence == "once" and self.last_completed is not None
+                and self.is_complete(self.last_completed))
+
+    def is_visible_on(self, day: date | None = None) -> bool:
+        """False for old finished instances, which only matter on the day they
+        were completed; keeps task lists from filling up with history."""
+        return not self.is_finished() or self.last_completed == (day or date.today())
+
+    def next_occurrence(self, completed_on: date) -> Task | None:
+        """A fresh, pending copy of this task due on its next date, or None
+        for a one-off task. Daily = completed_on + 1 day, weekly = + 7 days,
+        so an overdue task's next date counts from when it was really done."""
+        interval = RECURRENCE_DAYS[self.recurrence]
+        if not interval:
+            return None
+        return replace(self, due_date=completed_on + timedelta(days=interval),
+                       completed_count=0, last_completed=None,
+                       superseded=False, next_instance=None)
+
+    def status_on(self, day: date | None = None) -> str:
+        """One of "done", "partial", "pending", or "not due" for the given day."""
+        done = self.completions_on(day)
+        if done == self.frequency:
+            return "done"
+        if not self.is_due_on(day):
+            return "not due"
+        return "partial" if done else "pending"
+
+    def mark_complete(self, day: date | None = None) -> Task | None:
+        """Record one completed occurrence on the given day (default today).
+
+        When that finishes the day's last occurrence of a daily or weekly
+        task, a new Task instance is created for the next occurrence and
+        returned; this instance is marked superseded. Otherwise returns None.
+        Use Pet.complete_task to have the new instance added automatically.
+        """
+        day = day or date.today()
+        if self.is_finished():
+            return None  # already handed over; don't create a second successor
+        if not self.is_due_on(day):
+            raise ValueError(f"'{self.title}' isn't due until {self.due_date.isoformat()}")
         self.completed_count = min(self.completions_on(day) + 1, self.frequency)
         self.last_completed = day
+        if not self.is_complete(day):
+            return None
+        nxt = self.next_occurrence(day)
+        if nxt is not None:
+            self.superseded = True
+            self.next_instance = nxt
+        return nxt
 
     def mark_incomplete(self) -> None:
-        """Clear all completions so every occurrence is pending again."""
+        """Clear all completions so every occurrence is pending again. Does not
+        remove a next instance that was created; Pet.reopen_task does that."""
         self.completed_count = 0
         self.last_completed = None
+        self.superseded = False
+        self.next_instance = None
 
     def __str__(self) -> str:
         """Return a one-line, human-readable summary of the task."""
         when = fmt(self.preferred_time) if self.preferred_time else "any time"
         done = self.completions_on()
-        if done == self.frequency:
-            status = "done"
-        elif done:
+        status = self.status_on()
+        if status == "partial":
             status = f"{done}/{self.frequency} done"
-        else:
-            status = "pending"
+        elif status == "not due" and self.due_date is not None:
+            status = f"due {self.due_date.isoformat()}"
         repeat = f", x{self.frequency}/day" if self.frequency > 1 else ""
+        if self.recurrence != "daily":
+            repeat += f", {self.recurrence}"
         return (f"{self.title} ({self.duration_minutes} min, {self.priority.name.lower()}, "
                 f"{when}{repeat}) [{status}]")
 
@@ -128,29 +212,58 @@ class Pet:
     tasks: list[Task] = field(default_factory=list)
 
     def add_task(self, task: Task) -> None:
-        """Add a task to this pet, rejecting duplicate titles."""
-        if any(t.title == task.title for t in self.tasks):
+        """Add a task to this pet, rejecting duplicate titles among current
+        (non-superseded) tasks."""
+        if any(t.title == task.title and not t.superseded for t in self.tasks):
             raise ValueError(f"{self.name} already has a task titled '{task.title}'")
         self.tasks.append(task)
 
     def get_task(self, title: str) -> Task:
-        """Return the task with the given title, or raise KeyError."""
+        """Return the current instance of the titled task, or raise KeyError.
+        Superseded instances (completed history) are skipped."""
         for task in self.tasks:
-            if task.title == title:
+            if task.title == title and not task.superseded:
                 return task
         raise KeyError(f"{self.name} has no task titled '{title}'")
 
     def remove_task(self, title: str) -> None:
-        """Remove the task with the given title."""
-        self.tasks.remove(self.get_task(title))
+        """Remove the titled task, including its completed history."""
+        self.get_task(title)  # raises KeyError if missing
+        self.tasks = [t for t in self.tasks if t.title != title]
 
-    def pending_tasks(self) -> list[Task]:
-        """Return the tasks that are not yet completed."""
-        return [t for t in self.tasks if not t.completed]
+    def complete_task(self, title: str, day: date | None = None) -> Task | None:
+        """Mark one occurrence of the titled task done.
 
-    def completed_tasks(self) -> list[Task]:
-        """Return the tasks that are already completed."""
-        return [t for t in self.tasks if t.completed]
+        If that finishes a daily/weekly task for the day, its next instance is
+        added to this pet and returned (else None). Only the latest completed
+        instance is kept as history, so the list doesn't grow every day.
+        """
+        task = self.get_task(title)
+        nxt = task.mark_complete(day)
+        if nxt is not None:
+            self.tasks = [t for t in self.tasks
+                          if not (t.title == title and t.superseded and t is not task)]
+            self.tasks.insert(self._index_of(task) + 1, nxt)
+        return nxt
+
+    def reopen_task(self, task: Task) -> None:
+        """Undo all completions of this instance, removing any next instance
+        it created, so it becomes the current task again."""
+        if task.next_instance is not None:
+            self.tasks = [t for t in self.tasks if t is not task.next_instance]
+        task.mark_incomplete()
+
+    def _index_of(self, task: Task) -> int:
+        """Position of this exact task object in the list (identity, not ==)."""
+        return next(i for i, t in enumerate(self.tasks) if t is task)
+
+    def pending_tasks(self, day: date | None = None) -> list[Task]:
+        """Tasks due on the day (default today) that are not yet completed."""
+        return [t for t in self.tasks if t.is_due_on(day) and not t.is_complete(day)]
+
+    def completed_tasks(self, day: date | None = None) -> list[Task]:
+        """Tasks completed on the day (default today)."""
+        return [t for t in self.tasks if t.is_complete(day)]
 
 
 @dataclass
@@ -196,9 +309,9 @@ class Owner:
         """Every task across all pets, paired with the pet it belongs to."""
         return [(pet, task) for pet in self.pets for task in pet.tasks]
 
-    def pending_tasks(self) -> list[tuple[Pet, Task]]:
-        """Every pending task across all pets, paired with its pet."""
-        return [(pet, task) for pet, task in self.all_tasks() if not task.completed]
+    def pending_tasks(self, day: date | None = None) -> list[tuple[Pet, Task]]:
+        """Every task due and not yet completed on the day, paired with its pet."""
+        return [(pet, task) for pet in self.pets for task in pet.pending_tasks(day)]
 
 
 @dataclass
@@ -228,6 +341,7 @@ class DailyPlan:
     day: date
     scheduled: list[ScheduledTask] = field(default_factory=list)
     skipped: list[SkippedTask] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)  # e.g. preferred-time conflicts
 
     def total_minutes(self) -> int:
         """Total minutes of all scheduled tasks in the plan."""
@@ -255,6 +369,9 @@ class DailyPlan:
             lines.append("Skipped:")
             for item in self.skipped:
                 lines.append(f"  {item.pet.name}: {item.task.title} -- {item.reason}")
+        if self.warnings:
+            lines.append("Warnings:")
+            lines.extend(f"  {warning}" for warning in self.warnings)
         return "\n".join(lines)
 
 
@@ -275,13 +392,49 @@ class Scheduler:
     # -- retrieving & organizing tasks ---------------------------------------
 
     def get_tasks(self, pet_name: str | None = None, category: str | None = None,
-                  completed: bool | None = None) -> list[tuple[Pet, Task]]:
-        """Retrieve tasks across pets, optionally filtered by pet, category, status."""
+                  completed: bool | None = None, status: str | list[str] | None = None,
+                  day: date | None = None) -> list[tuple[Pet, Task]]:
+        """Retrieve tasks across pets, optionally filtered.
+
+        - pet_name / category: exact match.
+        - completed: True = all of the day's occurrences done, False = not.
+        - status: one or more of "done", "partial", "pending", "not due"
+          (see Task.status_on); e.g. ["pending", "partial"] = still to do.
+        - day: the day that completed/status are judged against (default today).
+        """
+        return self.filter_tasks(self.owner.all_tasks(), pet_name=pet_name,
+                                 category=category, completed=completed,
+                                 status=status, day=day)
+
+    def filter_tasks(self, items: list[tuple[Pet, Task]] | None = None, *,
+                     pet_name: str | None = None, completed: bool | None = None,
+                     category: str | None = None, status: str | list[str] | None = None,
+                     day: date | None = None) -> list[tuple[Pet, Task]]:
+        """Filter (pet, task) pairs by pet name and/or completion status.
+
+        items defaults to every task the owner has, but can be any list of
+        (pet, task) pairs -- e.g. one already sorted with sort_by_time -- and
+        its order is preserved. Filters left as None are ignored, so
+        filter_tasks(pet_name="Mochi", completed=False) means "Mochi's
+        unfinished tasks". Pet names match case-insensitively.
+
+        completed=True: every occurrence done on the day.
+        completed=False: due on the day and not yet fully done (a task not
+        due yet, like tomorrow's next instance, is neither).
+        Old completed instances from earlier days are always left out.
+        """
+        items = self.owner.all_tasks() if items is None else items
+        day = day or date.today()
+        wanted_pet = pet_name.strip().casefold() if pet_name is not None else None
+        statuses = {status} if isinstance(status, str) else set(status or ())
         return [
-            (pet, task) for pet, task in self.owner.all_tasks()
-            if (pet_name is None or pet.name == pet_name)
+            (pet, task) for pet, task in items
+            if task.is_visible_on(day)
+            and (wanted_pet is None or pet.name.casefold() == wanted_pet)
             and (category is None or task.category == category)
-            and (completed is None or task.completed == completed)
+            and (completed is None or (task.is_complete(day) if completed
+                                       else task.is_due_on(day) and not task.is_complete(day)))
+            and (not statuses or task.status_on(day) in statuses)
         ]
 
     def sort_by_priority(self, items: list[tuple[Pet, Task]]) -> list[tuple[Pet, Task]]:
@@ -290,10 +443,54 @@ class Scheduler:
                                              pt[1].duration_minutes, pt[1].title))
 
     def sort_by_time(self, items: list[tuple[Pet, Task]]) -> list[tuple[Pet, Task]]:
-        """Tasks with a preferred time first (earliest first), flexible tasks last."""
+        """Tasks with a preferred time first (earliest first), flexible tasks last.
+        Tasks at the same time are ordered by priority (highest first), then title."""
         return sorted(items, key=lambda pt: (pt[1].preferred_time is None,
                                              pt[1].preferred_time or time.min,
+                                             -pt[1].priority_score(),
                                              pt[1].title))
+
+    def detect_conflicts(self, day: date | None = None,
+                         pets: list[Pet] | None = None) -> list[str]:
+        """Warn about pending tasks whose preferred time windows overlap.
+
+        Never raises: returns one human-readable warning per overlapping pair,
+        across the same or different pets. Only the first occurrence of each
+        task has a preferred time, so only that occurrence is checked.
+        Sweep line: sort windows by start, keep the ones still open, and
+        compare each new window only against those, O(n log n + conflicts).
+        """
+        day = day or date.today()
+        pets = self.owner.pets if pets is None else pets
+        windows = sorted([
+            (to_minutes(task.preferred_time),
+             to_minutes(task.preferred_time) + task.duration_minutes, pet, task)
+            for pet in pets
+            for task in pet.tasks
+            if task.preferred_time is not None
+            and task.is_due_on(day)
+            and task.completions_on(day) == 0
+        ], key=lambda w: (w[0], w[1], w[2].name, w[3].title))
+
+        warnings: list[str] = []
+        open_windows: list[tuple[int, int, Pet, Task]] = []
+        for window in windows:
+            start = window[0]
+            open_windows = [w for w in open_windows if w[1] > start]
+            for other in open_windows:
+                warnings.append(self._conflict_message(other, window))
+            open_windows.append(window)
+        return warnings
+
+    @staticmethod
+    def _conflict_message(a: tuple[int, int, Pet, Task],
+                          b: tuple[int, int, Pet, Task]) -> str:
+        """Describe two overlapping preferred-time windows."""
+        def describe(w: tuple[int, int, Pet, Task]) -> str:
+            return (f"{w[2].name} '{w[3].title}' "
+                    f"({fmt(from_minutes(w[0]))}-{fmt(from_minutes(min(w[1], 24 * 60 - 1)))})")
+        scope = "same pet" if a[2] is b[2] else "owner can't do both"
+        return f"Conflict: {describe(a)} overlaps {describe(b)} -- {scope}"
 
     def tasks_by_pet(self) -> dict[str, list[Task]]:
         """Map each pet's name to a copy of its task list."""
@@ -311,24 +508,33 @@ class Scheduler:
 
     def mark_task_complete(self, pet_name: str, title: str,
                            day: date | None = None) -> Task:
-        """Record one completed occurrence of the named pet's task and return it."""
-        task = self.owner.get_pet(pet_name).get_task(title)
-        task.mark_complete(day)
+        """Record one completed occurrence of the named pet's task and return
+        the instance that was completed. If that finished a daily/weekly task,
+        its new next-occurrence instance is now on the pet (also available as
+        the returned task's next_instance)."""
+        pet = self.owner.get_pet(pet_name)
+        task = pet.get_task(title)
+        pet.complete_task(title, day)
         return task
 
     def reset_day(self) -> None:
-        """Clear all completions now. Not required between days: completions
-        are date-stamped, so yesterday's work never counts as done today."""
-        for _, task in self.owner.all_tasks():
-            task.mark_incomplete()
+        """Clear all completions now, removing any next-occurrence instances
+        they created. Not required between days: completions are date-stamped,
+        and finished recurring tasks have already handed over to a new instance."""
+        for pet in self.owner.pets:
+            for task in [t for t in pet.tasks if t.superseded]:
+                pet.reopen_task(task)
+            for task in pet.tasks:
+                task.mark_incomplete()
 
-    def summary(self) -> str:
+    def summary(self, day: date | None = None) -> str:
         """Plain-text overview of all pets and their task status."""
         lines = [f"{self.owner.name}'s pets:"]
         for pet in self.owner.pets:
-            done = len(pet.completed_tasks())
-            lines.append(f"  {pet.name} ({pet.species}) - {done}/{len(pet.tasks)} tasks done")
-            for task in pet.tasks:
+            visible = [t for t in pet.tasks if t.is_visible_on(day)]
+            done = len(pet.completed_tasks(day))
+            lines.append(f"  {pet.name} ({pet.species}) - {done}/{len(visible)} tasks done")
+            for task in visible:
                 lines.append(f"    - {task}")
         return "\n".join(lines)
 
@@ -354,8 +560,10 @@ class Scheduler:
             _Occurrence(pet, task, i)
             for pet in pets
             for task in pet.tasks
+            if task.is_due_on(plan.day)
             for i in range(task.completions_on(plan.day), task.frequency)
         ]
+        plan.warnings = self.detect_conflicts(plan.day, pets)
 
         # Pass 1 -- choose: walk in priority order and keep what fits the budget.
         remaining = self.owner.available_minutes

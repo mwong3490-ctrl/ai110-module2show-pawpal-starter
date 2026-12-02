@@ -1,3 +1,5 @@
+from datetime import time
+
 import streamlit as st
 
 from pawpal_system import Owner, Pet, Priority, Scheduler, Task
@@ -109,6 +111,14 @@ else:
         duration = st.number_input("Duration (minutes)", min_value=1, max_value=240, value=20)
     with col3:
         priority = st.selectbox("Priority", ["low", "medium", "high"], index=2)
+    col4, col5, col6 = st.columns(3)
+    with col4:
+        has_time = st.checkbox("Preferred time?")
+        preferred = st.time_input("At", value=time(8, 0), disabled=not has_time)
+    with col5:
+        recurrence = st.selectbox("Repeats", ["daily", "weekly", "once"])
+    with col6:
+        frequency = st.number_input("Times per day", min_value=1, max_value=6, value=1)
 
     if st.button("Add task"):
         title = task_title.strip()
@@ -120,25 +130,66 @@ else:
                     title=title,
                     duration_minutes=int(duration),
                     priority=PRIORITY_MAP[priority],
+                    preferred_time=preferred if has_time else None,
+                    recurrence=recurrence,
+                    frequency=int(frequency),
                 ))
                 st.session_state.plan = None
                 st.success(f"Added '{title}' for {task_pet}.")
             except ValueError as err:
                 st.error(str(err))
 
-    all_tasks = scheduler.sort_by_priority(scheduler.get_tasks())
-    if all_tasks:
+    # Warn about clashing preferred times as soon as tasks are entered.
+    for warning in scheduler.detect_conflicts():
+        st.warning(warning)
+
+    if scheduler.get_tasks():
         st.write("Current tasks:")
-        st.table([
-            {
-                "Pet": pet.name,
-                "Task": task.title,
-                "Minutes": task.duration_minutes,
-                "Priority": task.priority.name.lower(),
-                "Status": "done" if task.completed else "pending",
-            }
-            for pet, task in all_tasks
-        ])
+        fcol1, fcol2, fcol3 = st.columns(3)
+        with fcol1:
+            pet_filter = st.selectbox("Pet", ["All pets"] + [p.name for p in owner.pets])
+        with fcol2:
+            status_filter = st.multiselect(
+                "Status", ["pending", "partial", "done", "not due"],
+                default=["pending", "partial", "done"])
+        with fcol3:
+            sort_mode = st.radio("Sort by", ["time", "priority"], horizontal=True)
+
+        filtered = scheduler.get_tasks(
+            pet_name=None if pet_filter == "All pets" else pet_filter,
+            status=status_filter or None,
+        )
+        sort = scheduler.sort_by_time if sort_mode == "time" else scheduler.sort_by_priority
+        shown = sort(filtered)
+        if shown:
+            st.table([
+                {
+                    "Pet": pet.name,
+                    "Task": task.title,
+                    "Time": task.preferred_time.strftime("%H:%M") if task.preferred_time else "any",
+                    "Minutes": task.duration_minutes,
+                    "Priority": task.priority.name.lower(),
+                    "Repeats": (f"{task.recurrence} x{task.frequency}"
+                                if task.frequency > 1 else task.recurrence),
+                    "Status": task.status_on(),
+                }
+                for pet, task in shown
+            ])
+        else:
+            st.info("No tasks match these filters.")
+
+        to_do = scheduler.get_tasks(status=["pending", "partial"])
+        if to_do:
+            labels = {f"{pet.name}: {task.title}": (pet.name, task.title) for pet, task in to_do}
+            done_col1, done_col2 = st.columns([3, 1])
+            with done_col1:
+                choice = st.selectbox("Mark one occurrence done", list(labels))
+            with done_col2:
+                st.write("")
+                if st.button("Done"):
+                    scheduler.mark_task_complete(*labels[choice])
+                    st.session_state.plan = None
+                    st.rerun()
     else:
         st.info("No tasks yet. Add one above.")
 
@@ -170,6 +221,8 @@ if plan is not None:
             }
             for item in plan.scheduled
         ])
+    for warning in plan.warnings:
+        st.warning(warning)
     if plan.skipped:
         st.markdown("**Skipped**")
         st.table([
