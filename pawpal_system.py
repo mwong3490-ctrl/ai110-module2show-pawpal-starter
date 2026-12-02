@@ -57,8 +57,11 @@ class Task:
     category: str = "general"
     preferred_time: time | str | None = None
     frequency: int = 1  # occurrences per day, e.g. feeding twice daily
-    completed: bool = False
     description: str = ""
+    # Completion is tracked per occurrence and stamped with the day it happened,
+    # so a task completed yesterday automatically counts as pending today.
+    completed_count: int = 0
+    last_completed: date | None = None
 
     def __post_init__(self) -> None:
         """Validate duration and frequency, and parse preferred_time strings."""
@@ -73,18 +76,45 @@ class Task:
         """Return a numeric score used to rank tasks (higher = more important)."""
         return self.priority.value
 
-    def mark_complete(self) -> None:
-        """Mark this task as done."""
-        self.completed = True
+    def completions_on(self, day: date | None = None) -> int:
+        """How many occurrences were completed on the given day (default today)."""
+        day = day or date.today()
+        return self.completed_count if self.last_completed == day else 0
+
+    def remaining_on(self, day: date | None = None) -> int:
+        """How many occurrences are still pending on the given day."""
+        return self.frequency - self.completions_on(day)
+
+    def is_complete(self, day: date | None = None) -> bool:
+        """True once every occurrence for the given day has been completed."""
+        return self.remaining_on(day) == 0
+
+    @property
+    def completed(self) -> bool:
+        """True if all of today's occurrences are done."""
+        return self.is_complete()
+
+    def mark_complete(self, day: date | None = None) -> None:
+        """Record one completed occurrence on the given day (default today)."""
+        day = day or date.today()
+        self.completed_count = min(self.completions_on(day) + 1, self.frequency)
+        self.last_completed = day
 
     def mark_incomplete(self) -> None:
-        """Mark this task as not done (pending)."""
-        self.completed = False
+        """Clear all completions so every occurrence is pending again."""
+        self.completed_count = 0
+        self.last_completed = None
 
     def __str__(self) -> str:
         """Return a one-line, human-readable summary of the task."""
         when = fmt(self.preferred_time) if self.preferred_time else "any time"
-        status = "done" if self.completed else "pending"
+        done = self.completions_on()
+        if done == self.frequency:
+            status = "done"
+        elif done:
+            status = f"{done}/{self.frequency} done"
+        else:
+            status = "pending"
         repeat = f", x{self.frequency}/day" if self.frequency > 1 else ""
         return (f"{self.title} ({self.duration_minutes} min, {self.priority.name.lower()}, "
                 f"{when}{repeat}) [{status}]")
@@ -279,14 +309,16 @@ class Scheduler:
         """Remove a task from the named pet by title."""
         self.owner.get_pet(pet_name).remove_task(title)
 
-    def mark_task_complete(self, pet_name: str, title: str) -> Task:
-        """Mark the named pet's task complete and return it."""
+    def mark_task_complete(self, pet_name: str, title: str,
+                           day: date | None = None) -> Task:
+        """Record one completed occurrence of the named pet's task and return it."""
         task = self.owner.get_pet(pet_name).get_task(title)
-        task.mark_complete()
+        task.mark_complete(day)
         return task
 
     def reset_day(self) -> None:
-        """Start a new day: every task becomes pending again (tasks recur daily)."""
+        """Clear all completions now. Not required between days: completions
+        are date-stamped, so yesterday's work never counts as done today."""
         for _, task in self.owner.all_tasks():
             task.mark_incomplete()
 
@@ -322,13 +354,12 @@ class Scheduler:
             _Occurrence(pet, task, i)
             for pet in pets
             for task in pet.tasks
-            if not task.completed
-            for i in range(task.frequency)
+            for i in range(task.completions_on(plan.day), task.frequency)
         ]
 
+        # Pass 1 -- choose: walk in priority order and keep what fits the budget.
         remaining = self.owner.available_minutes
-        booked: list[tuple[int, int]] = []  # (start, end) in minutes
-
+        chosen: list[tuple[_Occurrence, int, str]] = []  # (occ, earliest, note)
         for occ in self._sort_tasks(occurrences):
             task = occ.task
             if not self._fits_in_time(task, remaining):
@@ -336,26 +367,50 @@ class Scheduler:
                     occ.pet, task,
                     f"needs {task.duration_minutes} min, only {remaining} min left"))
                 continue
-
-            earliest, note = self._earliest_start(occ)
-            start = self._find_slot(earliest, task.duration_minutes, booked)
-            if start is None and earliest > to_minutes(self.owner.day_start):
-                # Nothing free after the preferred/spaced time; try the whole day.
-                start = self._find_slot(
-                    to_minutes(self.owner.day_start), task.duration_minutes, booked)
-            if start is None:
-                plan.skipped.append(SkippedTask(
-                    occ.pet, task, "no free slot left in the day window"))
-                continue
-
-            end = start + task.duration_minutes
-            booked.append((start, end))
             remaining -= task.duration_minutes
+            earliest, note = self._earliest_start(occ)
+            chosen.append((occ, earliest, note))
+
+        booked: list[tuple[int, int]] = []  # (start, end) in minutes
+        pinned: dict[int, int] = {}  # id(occ) -> start minute
+
+        # Pass 2 -- pin: give each fixed-time task its exact preferred slot
+        # before any flexible task can claim it (higher priority wins ties).
+        day_end = to_minutes(self.owner.day_end)
+        for occ, earliest, note in chosen:
+            if note != "preferred":
+                continue
+            end = earliest + occ.task.duration_minutes
+            if end <= day_end and self._is_free(earliest, end, booked):
+                booked.append((earliest, end))
+                pinned[id(occ)] = earliest
+
+        # Pass 3 -- fill: place everything else into the remaining free time.
+        # A repeated task's occurrence never starts before the previous one ends.
+        prev_end: dict[tuple[int, int], int] = {}  # (id(pet), id(task)) -> end
+        for occ, earliest, note in chosen:
+            task = occ.task
+            key = (id(occ.pet), id(task))
+            start = pinned.get(id(occ))
+            if start is None:
+                floor = prev_end.get(key, to_minutes(self.owner.day_start))
+                earliest = max(earliest, floor)
+                start = self._find_slot(earliest, task.duration_minutes, booked)
+                if start is None and earliest > floor:
+                    # Nothing free after the preferred/spaced time; try earlier.
+                    start = self._find_slot(floor, task.duration_minutes, booked)
+                if start is None:
+                    plan.skipped.append(SkippedTask(
+                        occ.pet, task, "no free slot left in the day window"))
+                    continue
+                booked.append((start, start + task.duration_minutes))
+
+            prev_end[key] = start + task.duration_minutes
             plan.scheduled.append(ScheduledTask(
                 pet=occ.pet,
                 task=task,
                 start_time=from_minutes(start),
-                end_time=from_minutes(end),
+                end_time=from_minutes(start + task.duration_minutes),
                 reason=self._reason(occ, start, earliest, note),
             ))
 
@@ -391,20 +446,28 @@ class Scheduler:
         day_end = to_minutes(self.owner.day_end)
         task = occ.task
 
-        if occ.index == 0 and task.preferred_time is not None:
+        anchor, note = day_start, ""
+        if task.preferred_time is not None:
             preferred = to_minutes(task.preferred_time)
-            if preferred < day_start or preferred >= day_end:
-                return day_start, (
-                    f"preferred {fmt(task.preferred_time)} is outside the day window")
-            return preferred, "preferred"
+            if day_start <= preferred < day_end:
+                anchor, note = preferred, "preferred"
+            else:
+                note = f"preferred {fmt(task.preferred_time)} is outside the day window"
 
-        if task.frequency > 1:
-            # Spread repeated occurrences evenly across the day window.
-            spacing = (day_end - day_start) // task.frequency
-            return day_start + occ.index * spacing, (
-                f"occurrence {occ.index + 1} of {task.frequency}")
+        if occ.index == 0:
+            return anchor, note
 
-        return day_start, ""
+        # Later occurrences are spread evenly between the first one and the end
+        # of the day, so they always come after it (e.g. 18:00 then 19:00, never
+        # 14:00 then 18:00).
+        spacing = (day_end - anchor) // task.frequency
+        return anchor + occ.index * spacing, (
+            f"occurrence {occ.index + 1} of {task.frequency}")
+
+    @staticmethod
+    def _is_free(start: int, end: int, booked: list[tuple[int, int]]) -> bool:
+        """True if [start, end) overlaps none of the booked intervals."""
+        return all(end <= b_start or start >= b_end for b_start, b_end in booked)
 
     def _find_slot(self, earliest: int, duration: int,
                    booked: list[tuple[int, int]]) -> int | None:
@@ -415,7 +478,7 @@ class Scheduler:
             end = start + duration
             if end > day_end:
                 return None
-            if all(end <= b_start or start >= b_end for b_start, b_end in booked):
+            if self._is_free(start, end, booked):
                 return start
         return None
 
