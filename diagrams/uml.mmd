@@ -20,7 +20,7 @@ classDiagram
         +remove_pet(name: str) None
         +owns(pet: Pet) bool
         +all_tasks() list
-        +pending_tasks() list
+        +pending_tasks(day: date) list
     }
 
     class Pet {
@@ -31,8 +31,11 @@ classDiagram
         +add_task(task: Task) None
         +get_task(title: str) Task
         +remove_task(title: str) None
-        +pending_tasks() list~Task~
-        +completed_tasks() list~Task~
+        +complete_task(title: str, day: date) Task
+        +reopen_task(task: Task) None
+        +pending_tasks(day: date) list~Task~
+        +completed_tasks(day: date) list~Task~
+        -_index_of(task: Task) int
     }
 
     class Task {
@@ -42,29 +45,58 @@ classDiagram
         +str category
         +time preferred_time
         +int frequency
-        +bool completed
         +str description
+        +str recurrence
+        +date due_date
+        +int completed_count
+        +date last_completed
+        +bool superseded
+        +Task next_instance
+        +completed() bool
         +priority_score() int
-        +mark_complete() None
+        +completions_on(day: date) int
+        +remaining_on(day: date) int
+        +is_complete(day: date) bool
+        +is_due_on(day: date) bool
+        +is_finished() bool
+        +is_visible_on(day: date) bool
+        +status_on(day: date) str
+        +next_occurrence(completed_on: date) Task
+        +mark_complete(day: date) Task
         +mark_incomplete() None
     }
 
     class Scheduler {
         +Owner owner
-        +get_tasks(pet_name, category, completed) list
+        +get_tasks(pet_name, category, completed, status, day) list
+        +filter_tasks(items, pet_name, completed, category, status, day) list
         +sort_by_priority(items) list
         +sort_by_time(items) list
+        +find_conflicts(day: date, pets: list~Pet~) list~Conflict~
+        +detect_conflicts(day: date, pets: list~Pet~) list~str~
+        +find_schedule_conflicts(schedule: DailyPlan) list~Conflict~
+        +check_schedule(schedule: DailyPlan) list~str~
+        +conflict_warnings(day: date, schedule: DailyPlan) list~str~
         +tasks_by_pet() dict
         +add_task(pet_name: str, task: Task) None
         +remove_task(pet_name: str, title: str) None
-        +mark_task_complete(pet_name: str, title: str) Task
+        +mark_task_complete(pet_name: str, title: str, day: date) Task
         +reset_day() None
-        +summary() str
+        +summary(day: date) str
         +build_plan(day: date, pets: list~Pet~) DailyPlan
-        -sort_tasks(occurrences) list
-        -fits_in_time(task: Task, remaining: int) bool
-        -earliest_start(occurrence) int
-        -find_slot(earliest: int, duration: int, booked) int
+        -_sort_tasks(occurrences) list
+        -_fits_in_time(task: Task, remaining: int) bool
+        -_earliest_start(occ: _Occurrence) tuple
+        -_is_free(start: int, end: int, booked) bool
+        -_find_slot(earliest: int, duration: int, booked) int
+        -_reason(occ, start, earliest, note) str
+    }
+
+    class _Occurrence {
+        <<internal>>
+        +Pet pet
+        +Task task
+        +int index
     }
 
     class DailyPlan {
@@ -72,8 +104,11 @@ classDiagram
         +date day
         +list~ScheduledTask~ scheduled
         +list~SkippedTask~ skipped
+        +list~str~ warnings
         +total_minutes() int
         +for_pet(pet_name: str) list~ScheduledTask~
+        +conflicts() list~Conflict~
+        +has_conflicts() bool
         +explain() str
     }
 
@@ -92,11 +127,50 @@ classDiagram
         +str reason
     }
 
+    class Conflict {
+        <<frozen>>
+        +Pet pet_a
+        +Task task_a
+        +int start_a
+        +int end_a
+        +Pet pet_b
+        +Task task_b
+        +int start_b
+        +int end_b
+        +str kind
+        +same_pet() bool
+        +same_start() bool
+        +overlap_minutes() int
+        +message() str
+    }
+
+    class pawpal_system {
+        <<module>>
+        +dict RECURRENCE_DAYS
+        +find_overlaps(windows, kind: str) list~Conflict~
+        +schedule_conflicts(schedule: DailyPlan) list~Conflict~
+        +parse_time(value) time
+        +to_minutes(t: time) int
+        +from_minutes(minutes: int) time
+        +fmt(t: time) str
+    }
+
+    %% Ownership
     Owner "1" o-- "0..*" Pet : owns
     Pet "1" *-- "0..*" Task : has
     Task --> Priority : uses
+
+    %% Recurrence: a finished daily/weekly task links to its next instance
+    Task --> "0..1" Task : next_instance
+
+    %% Planning
     Scheduler --> Owner : reads constraints from
     Scheduler ..> DailyPlan : creates
+    Scheduler ..> ScheduledTask : creates
+    Scheduler ..> SkippedTask : creates
+    Scheduler ..> _Occurrence : splits repeats into
+    _Occurrence --> Task : one repeat of
+    _Occurrence --> Pet : for
     DailyPlan --> Owner : belongs to
     DailyPlan "1" *-- "0..*" ScheduledTask : contains
     DailyPlan "1" *-- "0..*" SkippedTask : contains
@@ -104,3 +178,10 @@ classDiagram
     ScheduledTask --> Pet : for
     SkippedTask --> Task : wraps
     SkippedTask --> Pet : for
+
+    %% Conflict detection
+    Scheduler ..> Conflict : creates
+    DailyPlan ..> Conflict : checks with
+    pawpal_system ..> Conflict : find_overlaps creates
+    Conflict --> "2" Pet : between
+    Conflict --> "2" Task : between
