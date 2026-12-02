@@ -110,12 +110,21 @@ class Task:
         return self.is_complete()
 
     def is_due_on(self, day: date | None = None) -> bool:
-        """True if the task belongs on the given day's plan.
+        """Decide whether this task belongs on the given day's plan.
 
-        A task is due from its due_date onward, so a missed weekly task stays
-        due (overdue) until it is done. Once an instance is finished for good
-        (a one-off task, or a recurring one that handed over to its next
-        instance) it only belongs to the day it was completed.
+        Rules, in order:
+        1. Before ``due_date`` the task is not due.
+        2. A finished instance (a completed one-off task, or a recurring task that
+           has handed over to its next instance) is due only on the day it was
+           completed, so it still shows as "done" that day and never again.
+        3. Otherwise it is due -- including every day after ``due_date``, so a
+           missed weekly task stays due (overdue) until it is done.
+
+        Args:
+            day: The day to check. Defaults to today.
+
+        Returns:
+            True if the task should be scheduled or listed for ``day``.
         """
         day = day or date.today()
         if self.due_date is not None and day < self.due_date:
@@ -138,9 +147,26 @@ class Task:
         return not self.is_finished() or self.last_completed == (day or date.today())
 
     def next_occurrence(self, completed_on: date) -> Task | None:
-        """A fresh, pending copy of this task due on its next date, or None
-        for a one-off task. Daily = completed_on + 1 day, weekly = + 7 days,
-        so an overdue task's next date counts from when it was really done."""
+        """Build the next instance of a recurring task.
+
+        The copy keeps every setting (title, duration, priority, preferred time,
+        frequency, recurrence) but starts with no completions. Its due date is
+        counted from when the task was actually completed, not from the old due
+        date, so a weekly task done three days late is next due seven days after
+        it was done.
+
+        Args:
+            completed_on: The day this instance was finished.
+
+        Returns:
+            A new pending ``Task`` due on ``completed_on + 1 day`` (daily) or
+            ``+ 7 days`` (weekly), or ``None`` for a one-off ("once") task.
+
+        Example:
+            >>> walk = Task("Walk", 30, Priority.HIGH, recurrence="weekly")
+            >>> walk.next_occurrence(date(2026, 12, 2)).due_date
+            datetime.date(2026, 12, 9)
+        """
         interval = RECURRENCE_DAYS[self.recurrence]
         if not interval:
             return None
@@ -158,12 +184,26 @@ class Task:
         return "partial" if done else "pending"
 
     def mark_complete(self, day: date | None = None) -> Task | None:
-        """Record one completed occurrence on the given day (default today).
+        """Record one completed occurrence and, when the day is finished, create the
+        next instance.
 
-        When that finishes the day's last occurrence of a daily or weekly
-        task, a new Task instance is created for the next occurrence and
-        returned; this instance is marked superseded. Otherwise returns None.
-        Use Pet.complete_task to have the new instance added automatically.
+        Completion is counted per occurrence (a ``frequency=2`` task needs two
+        calls) and capped at ``frequency``. When this call completes the day's
+        last occurrence of a daily or weekly task, ``next_occurrence`` builds the
+        following instance, and this one is marked ``superseded`` and linked to
+        it through ``next_instance``. This method does not add the new instance to
+        a pet -- use ``Pet.complete_task`` for that.
+
+        Args:
+            day: The day the occurrence was done. Defaults to today.
+
+        Returns:
+            The newly created next instance, or ``None`` if the day isn't finished
+            yet, the task is a one-off, or this instance was already finished.
+
+        Raises:
+            ValueError: If the task is not due yet on ``day`` (for example,
+                completing tomorrow's instance today).
         """
         day = day or date.today()
         if self.is_finished():
@@ -232,11 +272,24 @@ class Pet:
         self.tasks = [t for t in self.tasks if t.title != title]
 
     def complete_task(self, title: str, day: date | None = None) -> Task | None:
-        """Mark one occurrence of the titled task done.
+        """Mark one occurrence of a task done and add its next instance to this pet.
 
-        If that finishes a daily/weekly task for the day, its next instance is
-        added to this pet and returned (else None). Only the latest completed
-        instance is kept as history, so the list doesn't grow every day.
+        The completed instance stays in ``tasks`` as a record of what was done that
+        day, and the new instance is inserted right after it. Older completed
+        records of the same task are dropped, so each task keeps at most one record
+        plus its current instance and the list doesn't grow every day.
+
+        Args:
+            title: Title of the task to complete (its current instance is used).
+            day: The day the occurrence was done. Defaults to today.
+
+        Returns:
+            The new next-occurrence ``Task`` that was added, or ``None`` if none was
+            created (day not finished yet, or a one-off task).
+
+        Raises:
+            KeyError: If this pet has no current task with that title.
+            ValueError: If the task is not due yet on ``day``.
         """
         task = self.get_task(title)
         nxt = task.mark_complete(day)
@@ -351,6 +404,14 @@ class DailyPlan:
         """Return the scheduled tasks for the named pet."""
         return [item for item in self.scheduled if item.pet.name == pet_name]
 
+    def conflicts(self) -> list[Conflict]:
+        """Scheduled tasks in this plan whose time slots overlap."""
+        return schedule_conflicts(self)
+
+    def has_conflicts(self) -> bool:
+        """True if any two scheduled tasks overlap."""
+        return bool(self.conflicts())
+
     def explain(self) -> str:
         """Return a human-readable explanation of why each task was chosen and when."""
         lines = [
@@ -375,6 +436,113 @@ class DailyPlan:
         return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class Conflict:
+    """Two tasks whose time windows overlap (times in minutes since midnight).
+
+    kind is "preferred" (their preferred times clash, so the scheduler will
+    have to move one) or "scheduled" (they are actually booked at overlapping
+    times in a plan).
+    """
+
+    pet_a: Pet
+    task_a: Task
+    start_a: int
+    end_a: int
+    pet_b: Pet
+    task_b: Task
+    start_b: int
+    end_b: int
+    kind: str = "preferred"
+
+    @property
+    def same_pet(self) -> bool:
+        """True if both tasks belong to the same pet."""
+        return self.pet_a is self.pet_b
+
+    @property
+    def same_start(self) -> bool:
+        """True if both tasks start at exactly the same minute."""
+        return self.start_a == self.start_b
+
+    @property
+    def overlap_minutes(self) -> int:
+        """Number of minutes the two windows share.
+
+        Computed as ``min(ends) - max(starts)``; always positive for a real
+        conflict, since back-to-back windows are never reported.
+        """
+        return min(self.end_a, self.end_b) - max(self.start_a, self.start_b)
+
+    def message(self) -> str:
+        """Human-readable warning describing the clash."""
+        def describe(pet: Pet, task: Task, start: int, end: int) -> str:
+            return (f"{pet.name} '{task.title}' "
+                    f"({fmt(from_minutes(start))}-{fmt(from_minutes(min(end, 24 * 60 - 1)))})")
+        a = describe(self.pet_a, self.task_a, self.start_a, self.end_a)
+        b = describe(self.pet_b, self.task_b, self.start_b, self.end_b)
+        prefix = "Conflict" if self.kind == "preferred" else "Double-booked"
+        relation = "is at the same time as" if self.same_start else "overlaps"
+        scope = "same pet" if self.same_pet else "owner can't do both"
+        return f"{prefix}: {a} {relation} {b} -- {scope}"
+
+
+Window = tuple[int, int, "Pet", "Task"]  # (start, end, pet, task)
+
+
+def find_overlaps(windows: list[Window], kind: str = "preferred") -> list[Conflict]:
+    """Find every pair of time windows that overlap.
+
+    Uses a sweep line: windows are sorted by start time, and a list of
+    "still open" windows is kept. For each new window, windows that ended at or
+    before its start are dropped from the open list, and every window left in
+    it is a conflict with the new one. This costs O(n log n + k) for n windows
+    and k conflicts, instead of comparing all n*(n-1)/2 pairs.
+
+    Windows are half-open ``[start, end)``: a task ending at 08:30 and another
+    starting at 08:30 do not conflict. Ties are sorted by end, pet name, then
+    title, so the output order is deterministic.
+
+    Args:
+        windows: ``(start, end, pet, task)`` tuples, times in minutes since
+            midnight. Order doesn't matter.
+        kind: Label stored on each ``Conflict`` -- ``"preferred"`` or
+            ``"scheduled"``.
+
+    Returns:
+        One ``Conflict`` per overlapping pair (three mutually overlapping
+        windows give three conflicts). Empty if nothing overlaps.
+    """
+    ordered = sorted(windows, key=lambda w: (w[0], w[1], w[2].name, w[3].title))
+    conflicts: list[Conflict] = []
+    open_windows: list[Window] = []
+    for window in ordered:
+        start = window[0]
+        open_windows = [w for w in open_windows if w[1] > start]
+        for other in open_windows:
+            conflicts.append(Conflict(other[2], other[3], other[0], other[1],
+                                      window[2], window[3], window[0], window[1], kind))
+        open_windows.append(window)
+    return conflicts
+
+
+def schedule_conflicts(schedule: DailyPlan | list[ScheduledTask]) -> list[Conflict]:
+    """Find scheduled slots that overlap in a plan.
+
+    Args:
+        schedule: A ``DailyPlan`` or any list of ``ScheduledTask``.
+
+    Returns:
+        ``Conflict`` objects with ``kind="scheduled"``, one per double-booked
+        pair (same pet or different pets).
+    """
+    items = schedule.scheduled if isinstance(schedule, DailyPlan) else schedule
+    return find_overlaps([
+        (to_minutes(item.start_time), to_minutes(item.end_time), item.pet, item.task)
+        for item in items
+    ], kind="scheduled")
+
+
 @dataclass
 class _Occurrence:
     """One instance of a task on the day (a frequency-2 task yields two)."""
@@ -385,6 +553,19 @@ class _Occurrence:
 
 
 class Scheduler:
+    """Plans an owner's day across all of their pets.
+
+    Provides:
+    - Retrieving and organizing tasks: ``get_tasks``, ``filter_tasks``,
+      ``sort_by_priority``, ``sort_by_time``.
+    - Managing tasks: ``add_task``, ``remove_task``, ``mark_task_complete``
+      (which creates the next instance of daily/weekly tasks).
+    - Planning: ``build_plan`` (choose, pin, fill).
+    - Conflict detection: ``find_conflicts`` / ``detect_conflicts`` (preferred
+      times), ``find_schedule_conflicts`` / ``check_schedule`` (booked slots),
+      and ``conflict_warnings`` (both, never raises).
+    """
+
     def __init__(self, owner: Owner) -> None:
         """Create a scheduler for the given owner."""
         self.owner = owner
@@ -412,16 +593,32 @@ class Scheduler:
                      day: date | None = None) -> list[tuple[Pet, Task]]:
         """Filter (pet, task) pairs by pet name and/or completion status.
 
-        items defaults to every task the owner has, but can be any list of
-        (pet, task) pairs -- e.g. one already sorted with sort_by_time -- and
-        its order is preserved. Filters left as None are ignored, so
-        filter_tasks(pet_name="Mochi", completed=False) means "Mochi's
-        unfinished tasks". Pet names match case-insensitively.
+        Every filter left as ``None`` is ignored, and the filters that are given
+        must all match. The input order is preserved, so a list sorted with
+        ``sort_by_time`` stays sorted after filtering. Completed records from
+        earlier days (see ``Task.is_visible_on``) are always left out.
 
-        completed=True: every occurrence done on the day.
-        completed=False: due on the day and not yet fully done (a task not
-        due yet, like tomorrow's next instance, is neither).
-        Old completed instances from earlier days are always left out.
+        Args:
+            items: Pairs to filter. Defaults to every task the owner has.
+            pet_name: Keep only this pet's tasks. Case-insensitive, and leading or
+                trailing spaces are ignored.
+            completed: ``True`` keeps tasks with every occurrence done on ``day``.
+                ``False`` keeps tasks due on ``day`` that aren't fully done; a task
+                that isn't due yet (like tomorrow's next instance) is neither.
+            category: Keep only this task category.
+            status: One status or a list of them -- ``"done"``, ``"partial"``,
+                ``"pending"``, ``"not due"`` (see ``Task.status_on``).
+            day: The day that completion and status are judged against. Defaults
+                to today.
+
+        Returns:
+            A new list of the matching (pet, task) pairs, in input order.
+
+        Example::
+
+            # Mochi's unfinished tasks today, in time order
+            by_time = scheduler.sort_by_time(scheduler.get_tasks())
+            scheduler.filter_tasks(by_time, pet_name="mochi", completed=False)
         """
         items = self.owner.all_tasks() if items is None else items
         day = day or date.today()
@@ -438,31 +635,65 @@ class Scheduler:
         ]
 
     def sort_by_priority(self, items: list[tuple[Pet, Task]]) -> list[tuple[Pet, Task]]:
-        """Highest priority first; ties broken by shorter duration, then title."""
+        """Sort (pet, task) pairs from most to least important.
+
+        The sort key is a tuple, compared item by item:
+        ``(-priority, duration_minutes, title)``. Negating the priority puts HIGH
+        first; among equal priorities, shorter tasks come first (more of them fit
+        in the budget), and the title makes the order fully deterministic.
+
+        Args:
+            items: (pet, task) pairs in any order.
+
+        Returns:
+            A new sorted list; the input is not modified.
+        """
         return sorted(items, key=lambda pt: (-pt[1].priority_score(),
                                              pt[1].duration_minutes, pt[1].title))
 
     def sort_by_time(self, items: list[tuple[Pet, Task]]) -> list[tuple[Pet, Task]]:
-        """Tasks with a preferred time first (earliest first), flexible tasks last.
-        Tasks at the same time are ordered by priority (highest first), then title."""
+        """Sort (pet, task) pairs by preferred time, earliest first.
+
+        The sort key is ``(no_preferred_time, preferred_time, -priority, title)``:
+
+        - ``preferred_time is None`` is ``False`` for timed tasks and ``True`` for
+          flexible ones, and ``False < True``, so flexible tasks go last.
+        - ``preferred_time or time.min`` gives flexible tasks a placeholder so
+          ``None`` is never compared with a ``time``.
+        - Tasks at the same time are ordered by priority (highest first), then
+          title.
+
+        Args:
+            items: (pet, task) pairs in any order.
+
+        Returns:
+            A new sorted list; the input is not modified.
+        """
         return sorted(items, key=lambda pt: (pt[1].preferred_time is None,
                                              pt[1].preferred_time or time.min,
                                              -pt[1].priority_score(),
                                              pt[1].title))
 
-    def detect_conflicts(self, day: date | None = None,
-                         pets: list[Pet] | None = None) -> list[str]:
-        """Warn about pending tasks whose preferred time windows overlap.
+    def find_conflicts(self, day: date | None = None,
+                       pets: list[Pet] | None = None) -> list[Conflict]:
+        """Find tasks whose preferred times overlap, for the same or different pets.
 
-        Never raises: returns one human-readable warning per overlapping pair,
-        across the same or different pets. Only the first occurrence of each
-        task has a preferred time, so only that occurrence is checked.
-        Sweep line: sort windows by start, keep the ones still open, and
-        compare each new window only against those, O(n log n + conflicts).
+        Only tasks that are due on ``day``, have a preferred time, and haven't been
+        started yet that day are checked. Only the first occurrence of a task has a
+        preferred time, so later occurrences of repeated tasks aren't included.
+        A clash here doesn't mean the plan will double-book -- ``build_plan`` moves
+        one of the tasks -- but the owner probably wants to know.
+
+        Args:
+            day: Day to check. Defaults to today.
+            pets: Pets to include. Defaults to all of the owner's pets.
+
+        Returns:
+            ``Conflict`` objects with ``kind="preferred"``; see ``find_overlaps``.
         """
         day = day or date.today()
         pets = self.owner.pets if pets is None else pets
-        windows = sorted([
+        return find_overlaps([
             (to_minutes(task.preferred_time),
              to_minutes(task.preferred_time) + task.duration_minutes, pet, task)
             for pet in pets
@@ -470,27 +701,112 @@ class Scheduler:
             if task.preferred_time is not None
             and task.is_due_on(day)
             and task.completions_on(day) == 0
-        ], key=lambda w: (w[0], w[1], w[2].name, w[3].title))
+        ], kind="preferred")
 
+    def detect_conflicts(self, day: date | None = None,
+                         pets: list[Pet] | None = None) -> list[str]:
+        """Warning messages for overlapping preferred times.
+
+        Args:
+            day: Day to check. Defaults to today.
+            pets: Pets to include. Defaults to all of the owner's pets.
+
+        Returns:
+            One message per clashing pair, e.g.
+            ``"Conflict: Mochi 'Give meds' (12:30-12:35) is at the same time as
+            Luna 'Litter box' (12:30-12:40) -- owner can't do both"``.
+        """
+        return [conflict.message() for conflict in self.find_conflicts(day, pets)]
+
+    def find_schedule_conflicts(self, schedule: DailyPlan | list[ScheduledTask]
+                                ) -> list[Conflict]:
+        """Find tasks whose scheduled slots overlap -- the same pet, or two different
+        pets booked at the same time.
+
+        ``build_plan`` never double-books, so on its output this is a sanity check.
+        It matters for plans that were changed by hand or built elsewhere.
+
+        Args:
+            schedule: A ``DailyPlan`` or any list of ``ScheduledTask``.
+
+        Returns:
+            ``Conflict`` objects with ``kind="scheduled"``.
+        """
+        return schedule_conflicts(schedule)
+
+    def check_schedule(self, schedule: DailyPlan | list[ScheduledTask]) -> list[str]:
+        """Warning messages for double-booked slots in a schedule.
+
+        Args:
+            schedule: A ``DailyPlan`` or any list of ``ScheduledTask``.
+
+        Returns:
+            One ``"Double-booked: ..."`` message per overlapping pair.
+        """
+        return [conflict.message() for conflict in self.find_schedule_conflicts(schedule)]
+
+    def conflict_warnings(self, day: date | None = None,
+                          schedule: DailyPlan | list[ScheduledTask] | None = None
+                          ) -> list[str]:
+        """Lightweight conflict check that always returns warnings and never raises.
+
+        Checks the preferred times of every pending task due on ``day`` and, if a
+        schedule is given, its booked slots. Each task or slot is read on its own
+        inside a ``try``, so one bad entry (a time stored as ``"8am"``, a slot that
+        ends before it starts, something that isn't a slot) becomes its own
+        "Skipped ..." warning and everything else is still checked. A final
+        catch-all guarantees a list comes back even if something unexpected fails.
+
+        Because it catches every exception, a bug inside the check shows up as a
+        warning rather than a traceback; use ``find_conflicts`` /
+        ``find_schedule_conflicts`` directly when you want errors to surface.
+
+        Args:
+            day: Day whose preferred times are checked. Defaults to today.
+            schedule: Optional ``DailyPlan`` or list of ``ScheduledTask`` to check
+                for double-booking.
+
+        Returns:
+            Warning strings, preferred-time conflicts first, then double-bookings.
+            An empty list means no conflicts were found.
+
+        Example::
+
+            for warning in scheduler.conflict_warnings(today, plan):
+                print("!", warning)
+        """
         warnings: list[str] = []
-        open_windows: list[tuple[int, int, Pet, Task]] = []
-        for window in windows:
-            start = window[0]
-            open_windows = [w for w in open_windows if w[1] > start]
-            for other in open_windows:
-                warnings.append(self._conflict_message(other, window))
-            open_windows.append(window)
-        return warnings
+        try:
+            day = day or date.today()
+            preferred: list[Window] = []
+            for pet in self.owner.pets:
+                for task in pet.tasks:
+                    try:
+                        if (task.preferred_time is not None and task.is_due_on(day)
+                                and task.completions_on(day) == 0):
+                            start = to_minutes(task.preferred_time)
+                            preferred.append((start, start + task.duration_minutes, pet, task))
+                    except Exception as err:  # noqa: BLE001 -- warn, don't crash
+                        warnings.append(f"Skipped {pet.name} '{task.title}': "
+                                        f"invalid preferred time ({err})")
+            warnings.extend(c.message() for c in find_overlaps(preferred, "preferred"))
 
-    @staticmethod
-    def _conflict_message(a: tuple[int, int, Pet, Task],
-                          b: tuple[int, int, Pet, Task]) -> str:
-        """Describe two overlapping preferred-time windows."""
-        def describe(w: tuple[int, int, Pet, Task]) -> str:
-            return (f"{w[2].name} '{w[3].title}' "
-                    f"({fmt(from_minutes(w[0]))}-{fmt(from_minutes(min(w[1], 24 * 60 - 1)))})")
-        scope = "same pet" if a[2] is b[2] else "owner can't do both"
-        return f"Conflict: {describe(a)} overlaps {describe(b)} -- {scope}"
+            if schedule is not None:
+                items = schedule.scheduled if isinstance(schedule, DailyPlan) else schedule
+                booked: list[Window] = []
+                for item in items:
+                    try:
+                        start, end = to_minutes(item.start_time), to_minutes(item.end_time)
+                        if end <= start:
+                            raise ValueError("ends before it starts")
+                        booked.append((start, end, item.pet, item.task))
+                    except Exception as err:  # noqa: BLE001 -- warn, don't crash
+                        label = getattr(getattr(item, "task", None), "title", repr(item))
+                        warnings.append(f"Skipped scheduled '{label}': invalid time slot ({err})")
+                warnings.extend(c.message() for c in find_overlaps(booked, "scheduled"))
+        except Exception as err:  # noqa: BLE001 -- last-resort guard
+            warnings.append(f"Conflict check could not finish: {err}")
+        return warnings
 
     def tasks_by_pet(self) -> dict[str, list[Task]]:
         """Map each pet's name to a copy of its task list."""
@@ -541,14 +857,39 @@ class Scheduler:
     # -- building the daily plan --------------------------------------------
 
     def build_plan(self, day: date | None = None, pets: list[Pet] | None = None) -> DailyPlan:
-        """Choose and order tasks for all (or the given) pets within one shared budget.
+        """Build one day's plan for all (or the given) pets within one time budget.
 
-        Rules:
-        - Only task minutes count against available_minutes; idle gaps do not.
-        - Tasks are placed greedily in priority order; a task that doesn't fit
-          is skipped and the scheduler keeps trying the remaining tasks.
-        - A preferred_time is honored if that slot is free and inside the day
-          window; otherwise the task moves to the next free slot.
+        Every pending occurrence that is due on the day is considered (a
+        ``frequency=2`` task with one feed done contributes one occurrence). The
+        plan is then built in three passes:
+
+        1. **Choose** -- walk occurrences in ``_sort_tasks`` order (priority
+           first) and keep each one whose duration still fits in
+           ``available_minutes``. Only task minutes count, not idle gaps. A task
+           that doesn't fit is skipped and the rest are still tried.
+        2. **Pin** -- give each chosen task that has a preferred time its exact
+           slot, if free and inside the day window. This runs before flexible tasks
+           are placed, so a high-priority flexible task can't take a lower-priority
+           task's fixed time. When two tasks want the same time, the earlier one in
+           priority order wins.
+        3. **Fill** -- place everything else at the first free slot at or after
+           its earliest start (see ``_earliest_start``), falling back to earlier in
+           the day if nothing later is free. Occurrences of a repeated task never
+           start before the previous one ends.
+
+        Preferred-time clashes and any double-booking found in the result are
+        recorded in ``plan.warnings``.
+
+        Args:
+            day: Day to plan. Defaults to today.
+            pets: Pets to include. Defaults to all of the owner's pets.
+
+        Returns:
+            A ``DailyPlan`` with ``scheduled`` sorted by start time, ``skipped``
+            tasks with reasons, and ``warnings``.
+
+        Raises:
+            ValueError: If a given pet doesn't belong to this owner.
         """
         pets = self.owner.pets if pets is None else pets
         for pet in pets:
@@ -623,13 +964,30 @@ class Scheduler:
             ))
 
         plan.scheduled.sort(key=lambda item: item.start_time)
+        # Sanity check: the placement passes should never double-book.
+        plan.warnings.extend(conflict.message() for conflict in plan.conflicts())
         return plan
 
     # -- helpers ------------------------------------------------------------
 
     def _sort_tasks(self, occurrences: list[_Occurrence]) -> list[_Occurrence]:
-        """Deterministic order: priority, owner-preferred category, fixed-time
-        tasks, shorter duration, earlier occurrence, then pet/title."""
+        """Order occurrences for the "choose" pass of ``build_plan``.
+
+        Sort key, most important first:
+
+        1. Higher priority.
+        2. Category the owner prefers.
+        3. Tasks with a preferred time (they have fewer places they can go).
+        4. Shorter duration (more tasks fit in the budget).
+        5. Earlier occurrence of a repeated task (occurrence 1 before 2).
+        6. Pet name, then title, so the result is always the same.
+
+        Args:
+            occurrences: Occurrences in any order.
+
+        Returns:
+            A new sorted list.
+        """
         prefs = set(self.owner.preferences)
         return sorted(
             occurrences,
@@ -649,7 +1007,23 @@ class Scheduler:
         return task.duration_minutes <= remaining
 
     def _earliest_start(self, occ: _Occurrence) -> tuple[int, str]:
-        """Earliest minute this occurrence may start, plus a note for the reason."""
+        """Work out the earliest minute an occurrence should start, and why.
+
+        - First occurrence: its preferred time if that is inside the day window,
+          otherwise the start of the day.
+        - Later occurrences of a repeated task: spread evenly between the first
+          occurrence and the end of the day, so they always come after it. With a
+          window of 08:00-20:00, a twice-daily task at 18:00 gets 18:00 and 19:00,
+          and one without a preferred time gets 08:00 and 14:00.
+
+        Args:
+            occ: The occurrence to place.
+
+        Returns:
+            ``(minute, note)``: the earliest start in minutes since midnight, and
+            ``"preferred"``, ``"occurrence N of M"``, a note that the preferred time
+            is outside the window, or ``""``.
+        """
         day_start = to_minutes(self.owner.day_start)
         day_end = to_minutes(self.owner.day_end)
         task = occ.task
@@ -674,12 +1048,40 @@ class Scheduler:
 
     @staticmethod
     def _is_free(start: int, end: int, booked: list[tuple[int, int]]) -> bool:
-        """True if [start, end) overlaps none of the booked intervals."""
+        """Check whether an interval is free of every booked interval.
+
+        Intervals are half-open ``[start, end)``: two intervals overlap unless one
+        ends at or before the other starts.
+
+        Args:
+            start: Start minute of the candidate interval.
+            end: End minute of the candidate interval.
+            booked: ``(start, end)`` intervals already taken.
+
+        Returns:
+            True if ``[start, end)`` overlaps none of ``booked``.
+        """
         return all(end <= b_start or start >= b_end for b_start, b_end in booked)
 
     def _find_slot(self, earliest: int, duration: int,
                    booked: list[tuple[int, int]]) -> int | None:
-        """First start >= earliest where [start, start+duration) is free."""
+        """Find the earliest free start time at or after ``earliest``.
+
+        Only a few start times need checking: ``earliest`` itself, and the end of
+        each booked interval after it. Any free slot can be slid back to one of
+        those points, because it either starts at ``earliest`` or right after
+        something ends. They are tried in ascending order; the first one that's
+        free wins. If a candidate would run past the end of the day, every later one
+        would too, so the search stops there.
+
+        Args:
+            earliest: Earliest allowed start, in minutes since midnight.
+            duration: Length of the task in minutes.
+            booked: ``(start, end)`` intervals already taken.
+
+        Returns:
+            The start minute, or ``None`` if no free slot fits before ``day_end``.
+        """
         day_end = to_minutes(self.owner.day_end)
         candidates = sorted({earliest, *(end for _, end in booked if end > earliest)})
         for start in candidates:

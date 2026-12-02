@@ -140,7 +140,7 @@ else:
                 st.error(str(err))
 
     # Warn about clashing preferred times as soon as tasks are entered.
-    for warning in scheduler.detect_conflicts():
+    for warning in scheduler.conflict_warnings():
         st.warning(warning)
 
     if scheduler.get_tasks():
