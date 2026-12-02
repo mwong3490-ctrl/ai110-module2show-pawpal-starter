@@ -1,5 +1,7 @@
 import streamlit as st
 
+from pawpal_system import Owner, Pet, Priority, Scheduler, Task
+
 st.set_page_config(page_title="PawPal+", page_icon="🐾", layout="centered")
 
 st.title("🐾 PawPal+")
@@ -42,9 +44,12 @@ st.subheader("Quick Demo Inputs (UI only)")
 owner_name = st.text_input("Owner name", value="Jordan")
 pet_name = st.text_input("Pet name", value="Mochi")
 species = st.selectbox("Species", ["dog", "cat", "other"])
+available_minutes = st.number_input(
+    "Time available today (minutes)", min_value=0, max_value=720, value=120
+)
 
 st.markdown("### Tasks")
-st.caption("Add a few tasks. In your final version, these should feed into your scheduler.")
+st.caption("Add a few tasks. They feed into the scheduler below.")
 
 if "tasks" not in st.session_state:
     st.session_state.tasks = []
@@ -58,9 +63,15 @@ with col3:
     priority = st.selectbox("Priority", ["low", "medium", "high"], index=2)
 
 if st.button("Add task"):
-    st.session_state.tasks.append(
-        {"title": task_title, "duration_minutes": int(duration), "priority": priority}
-    )
+    title = task_title.strip()
+    if not title:
+        st.error("Task title can't be empty.")
+    elif any(t["title"] == title for t in st.session_state.tasks):
+        st.error(f"There is already a task titled '{title}'.")
+    else:
+        st.session_state.tasks.append(
+            {"title": title, "duration_minutes": int(duration), "priority": priority}
+        )
 
 if st.session_state.tasks:
     st.write("Current tasks:")
@@ -71,18 +82,45 @@ else:
 st.divider()
 
 st.subheader("Build Schedule")
-st.caption("This button should call your scheduling logic once you implement it.")
+st.caption("Builds today's plan from the owner, pet and tasks above.")
+
+PRIORITY_MAP = {"low": Priority.LOW, "medium": Priority.MEDIUM, "high": Priority.HIGH}
 
 if st.button("Generate schedule"):
-    st.warning(
-        "Not implemented yet. Next step: create your scheduling logic (classes/functions) and call it here."
-    )
-    st.markdown(
-        """
-Suggested approach:
-1. Design your UML (draft).
-2. Create class stubs (no logic).
-3. Implement scheduling behavior.
-4. Connect your scheduler here and display results.
-"""
-    )
+    if not st.session_state.tasks:
+        st.warning("Add at least one task first.")
+    else:
+        owner = Owner(name=owner_name or "Owner", available_minutes=int(available_minutes))
+        pet = Pet(name=pet_name or "Pet", species=species)
+        for t in st.session_state.tasks:
+            pet.add_task(Task(
+                title=t["title"],
+                duration_minutes=t["duration_minutes"],
+                priority=PRIORITY_MAP[t["priority"]],
+            ))
+        owner.add_pet(pet)
+
+        plan = Scheduler(owner).build_plan()
+
+        st.success(
+            f"Scheduled {len(plan.scheduled)} task(s) using "
+            f"{plan.total_minutes()} of {owner.available_minutes} minutes."
+        )
+        if plan.scheduled:
+            st.table([
+                {
+                    "Time": f"{item.start_time:%H:%M}-{item.end_time:%H:%M}",
+                    "Pet": item.pet.name,
+                    "Task": item.task.title,
+                    "Why": item.reason,
+                }
+                for item in plan.scheduled
+            ])
+        if plan.skipped:
+            st.markdown("**Skipped**")
+            st.table([
+                {"Pet": item.pet.name, "Task": item.task.title, "Reason": item.reason}
+                for item in plan.skipped
+            ])
+        with st.expander("Full explanation"):
+            st.text(plan.explain())
