@@ -8,41 +8,23 @@ st.set_page_config(page_title="PawPal+", page_icon="🐾", layout="centered")
 
 st.title("🐾 PawPal+")
 
-st.markdown(
-    """
-Welcome to the PawPal+ starter app.
-
-This file is intentionally thin. It gives you a working Streamlit app so you can start quickly,
-but **it does not implement the project logic**. Your job is to design the system and build it.
-
-Use this app as your interactive demo once your backend classes/functions exist.
-"""
+st.caption(
+    "Plan care for all of your pets in one shared daily schedule. Tasks are sorted by "
+    "time or priority, clashing times are flagged, and recurring tasks roll over "
+    "automatically when you mark them done."
 )
-
-with st.expander("Scenario", expanded=True):
-    st.markdown(
-        """
-**PawPal+** is a pet care planning assistant. It helps a pet owner plan care tasks
-for their pet(s) based on constraints like time, priority, and preferences.
-
-You will design and implement the scheduling logic and connect it to this Streamlit UI.
-"""
-    )
-
-with st.expander("What you need to build", expanded=True):
-    st.markdown(
-        """
-At minimum, your system should:
-- Represent pet care tasks (what needs to happen, how long it takes, priority)
-- Represent the pet and the owner (basic info and preferences)
-- Build a plan/schedule for a day that chooses and orders tasks based on constraints
-- Explain the plan (why each task was chosen and when it happens)
-"""
-    )
 
 st.divider()
 
 PRIORITY_MAP = {"low": Priority.LOW, "medium": Priority.MEDIUM, "high": Priority.HIGH}
+PRIORITY_LABEL = {Priority.HIGH: "🔴 High", Priority.MEDIUM: "🟠 Medium", Priority.LOW: "🟢 Low"}
+STATUS_LABEL = {"pending": "⏳ Pending", "partial": "🟡 Partly done",
+                "done": "✅ Done", "not due": "📅 Not due"}
+
+
+def fmt_minutes(minutes: int) -> str:
+    """Format minutes since midnight as HH:MM."""
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 # The Owner (with its pets and their tasks) lives in session_state so it
 # survives Streamlit's top-to-bottom rerun on every interaction.
@@ -139,12 +121,45 @@ else:
             except ValueError as err:
                 st.error(str(err))
 
-    # Warn about clashing preferred times as soon as tasks are entered.
-    for warning in scheduler.conflict_warnings():
-        st.warning(warning)
-
     if scheduler.get_tasks():
-        st.write("Current tasks:")
+        # --- Conflict check (Scheduler.find_conflicts) ---------------------------
+        st.markdown("#### Time conflicts")
+        conflicts = scheduler.find_conflicts()
+        if conflicts:
+            st.warning(
+                f"⚠️ {len(conflicts)} pair(s) of tasks want overlapping times. When you "
+                "build the schedule, the lower-priority task will be moved to the next "
+                "free slot. To avoid that, change one of the preferred times."
+            )
+            st.table([
+                {
+                    "Task 1": f"{c.pet_a.name}: {c.task_a.title}",
+                    "Time 1": f"{fmt_minutes(c.start_a)}-{fmt_minutes(c.end_a)}",
+                    "Task 2": f"{c.pet_b.name}: {c.task_b.title}",
+                    "Time 2": f"{fmt_minutes(c.start_b)}-{fmt_minutes(c.end_b)}",
+                    "Overlap": f"{c.overlap_minutes} min",
+                    "Who": "Same pet" if c.same_pet else "Different pets",
+                }
+                for c in conflicts
+            ])
+        else:
+            st.success("✅ No time conflicts. No two tasks want the same time.")
+
+        # Catches bad data (e.g. an unreadable time) without crashing the page.
+        for warning in scheduler.conflict_warnings():
+            if warning.startswith("Skipped"):
+                st.warning(warning)
+
+        # --- Task list (Scheduler.get_tasks + sort_by_time / sort_by_priority) ---
+        st.markdown("#### Current tasks")
+        to_do_count = len(scheduler.get_tasks(status=["pending", "partial"]))
+        done_count = len(scheduler.get_tasks(status="done"))
+        later_count = len(scheduler.get_tasks(status="not due"))
+        mcol1, mcol2, mcol3 = st.columns(3)
+        mcol1.metric("To do today", to_do_count)
+        mcol2.metric("Done today", done_count)
+        mcol3.metric("Coming up", later_count)
+
         fcol1, fcol2, fcol3 = st.columns(3)
         with fcol1:
             pet_filter = st.selectbox("Pet", ["All pets"] + [p.name for p in owner.pets])
@@ -162,16 +177,22 @@ else:
         sort = scheduler.sort_by_time if sort_mode == "time" else scheduler.sort_by_priority
         shown = sort(filtered)
         if shown:
+            st.caption(
+                f"Showing {len(shown)} task(s), "
+                + ("earliest preferred time first; flexible tasks last."
+                   if sort_mode == "time" else "highest priority first; shorter tasks break ties.")
+            )
             st.table([
                 {
+                    "Time": task.preferred_time.strftime("%H:%M") if task.preferred_time else "Flexible",
                     "Pet": pet.name,
                     "Task": task.title,
-                    "Time": task.preferred_time.strftime("%H:%M") if task.preferred_time else "any",
                     "Minutes": task.duration_minutes,
-                    "Priority": task.priority.name.lower(),
-                    "Repeats": (f"{task.recurrence} x{task.frequency}"
+                    "Priority": PRIORITY_LABEL[task.priority],
+                    "Repeats": (f"{task.recurrence} ×{task.frequency}"
                                 if task.frequency > 1 else task.recurrence),
-                    "Status": task.status_on(),
+                    "Status": STATUS_LABEL[task.status_on()],
+                    "Due": task.due_date.strftime("%b %d") if task.due_date else "Today",
                 }
                 for pet, task in shown
             ])
@@ -187,9 +208,19 @@ else:
             with done_col2:
                 st.write("")
                 if st.button("Done"):
-                    scheduler.mark_task_complete(*labels[choice])
+                    pet_name, title = labels[choice]
+                    nxt = scheduler.mark_task_complete(pet_name, title).next_instance
                     st.session_state.plan = None
+                    st.session_state.flash = (
+                        f"Marked '{title}' done. Next one is due {nxt.due_date:%b %d}."
+                        if nxt is not None else f"Marked one occurrence of '{title}' done."
+                    )
                     st.rerun()
+        else:
+            st.success("🎉 Everything due today is done.")
+
+        if "flash" in st.session_state:
+            st.success(st.session_state.pop("flash"))
     else:
         st.info("No tasks yet. Add one above.")
 
@@ -207,27 +238,54 @@ if st.button("Generate schedule"):
 
 plan = st.session_state.plan
 if plan is not None:
-    st.success(
-        f"Scheduled {len(plan.scheduled)} task(s) using "
-        f"{plan.total_minutes()} of {plan.owner.available_minutes} minutes."
-    )
+    used, budget = plan.total_minutes(), plan.owner.available_minutes
+    kcol1, kcol2, kcol3 = st.columns(3)
+    kcol1.metric("Scheduled", len(plan.scheduled))
+    kcol2.metric("Minutes used", f"{used} / {budget}")
+    kcol3.metric("Skipped", len(plan.skipped))
+    if budget:
+        st.progress(min(used / budget, 1.0), text=f"{used / budget:.0%} of your time budget")
+
     if plan.scheduled:
+        st.success(f"✅ Your plan for {plan.day:%A, %b %d} is ready.")
+
+        # Sanity check with Scheduler.check_schedule: the plan should never
+        # book two tasks at the same time.
+        double_booked = scheduler.check_schedule(plan)
+        if double_booked:
+            for message in double_booked:
+                st.error(message)
+        else:
+            st.caption("Checked: no two tasks in this plan overlap.")
+
+        pet_names = sorted({item.pet.name for item in plan.scheduled})
+        view = st.selectbox("Show", ["All pets"] + pet_names, key="plan_view")
+        items = plan.scheduled if view == "All pets" else plan.for_pet(view)
         st.table([
             {
                 "Time": f"{item.start_time:%H:%M}-{item.end_time:%H:%M}",
                 "Pet": item.pet.name,
                 "Task": item.task.title,
+                "Priority": PRIORITY_LABEL[item.task.priority],
                 "Why": item.reason,
             }
-            for item in plan.scheduled
+            for item in items
         ])
-    for warning in plan.warnings:
-        st.warning(warning)
+    else:
+        st.warning("Nothing could be scheduled. Try adding more time or shorter tasks.")
+
+    if plan.warnings:
+        with st.expander(f"⚠️ {len(plan.warnings)} preferred-time clash(es) were resolved"):
+            for warning in plan.warnings:
+                st.warning(warning)
+
     if plan.skipped:
-        st.markdown("**Skipped**")
+        st.warning(f"{len(plan.skipped)} task(s) didn't fit today:")
         st.table([
-            {"Pet": item.pet.name, "Task": item.task.title, "Reason": item.reason}
+            {"Pet": item.pet.name, "Task": item.task.title,
+             "Priority": PRIORITY_LABEL[item.task.priority], "Reason": item.reason}
             for item in plan.skipped
         ])
+
     with st.expander("Full explanation"):
         st.text(plan.explain())
