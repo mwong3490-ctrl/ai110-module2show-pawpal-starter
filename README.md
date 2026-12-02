@@ -47,12 +47,18 @@ pip install -r requirements.txt
 Paste a sample of your app's CLI or Streamlit output here so a reader can see what a generated plan looks like:
 
 ```
-# e.g.:
-# Daily plan for Biscuit (Golden Retriever):
-#   08:00 — Morning walk (30 min) [priority: high]
-#   09:00 — Feeding (10 min) [priority: high]
-#   ...
-```
+============================================================
+Today's Schedule - Wednesday, December 02, 2026
+Owner: Jordan  |  Pets: Mochi, Luna
+============================================================
+07:30-08:00  Mochi  Morning walk   (high priority; owner prefers 'exercise'; at preferred time 07:30)
+08:00-08:05  Luna   Feed Luna      (high priority; at preferred time 08:00)
+08:15-08:25  Mochi  Breakfast      (high priority; at preferred time 08:15)
+12:30-12:40  Luna   Litter box     (medium priority; at preferred time 12:30)
+18:00-18:30  Mochi  Evening walk   (medium priority; owner prefers 'exercise'; at preferred time 18:00)
+19:30-19:45  Luna   Play session   (low priority; at preferred time 19:30)
+------------------------------------------------------------
+Total: 100 of 180 available minutes
 
 ## 🧪 Testing PawPal+
 

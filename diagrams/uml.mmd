@@ -1,21 +1,26 @@
 classDiagram
-    %% PawPal+ draft design. Keep this file updated so it matches your final implementation.
+    %% PawPal+ design. Keep this file updated so it matches your final implementation.
 
     class Priority {
         <<enumeration>>
-        LOW
-        MEDIUM
-        HIGH
+        LOW = 1
+        MEDIUM = 2
+        HIGH = 3
     }
 
     class Owner {
         +str name
         +int available_minutes
-        +str day_start
+        +time day_start
+        +time day_end
         +list~str~ preferences
         +list~Pet~ pets
         +add_pet(pet: Pet) None
         +get_pet(name: str) Pet
+        +remove_pet(name: str) None
+        +owns(pet: Pet) bool
+        +all_tasks() list
+        +pending_tasks() list
     }
 
     class Pet {
@@ -24,7 +29,10 @@ classDiagram
         +int age
         +list~Task~ tasks
         +add_task(task: Task) None
+        +get_task(title: str) Task
         +remove_task(title: str) None
+        +pending_tasks() list~Task~
+        +completed_tasks() list~Task~
     }
 
     class Task {
@@ -32,36 +40,67 @@ classDiagram
         +int duration_minutes
         +Priority priority
         +str category
-        +str preferred_time
+        +time preferred_time
+        +int frequency
+        +bool completed
+        +str description
         +priority_score() int
+        +mark_complete() None
+        +mark_incomplete() None
     }
 
     class Scheduler {
         +Owner owner
-        +build_plan(pet: Pet) DailyPlan
-        -sort_tasks(tasks: list~Task~) list~Task~
+        +get_tasks(pet_name, category, completed) list
+        +sort_by_priority(items) list
+        +sort_by_time(items) list
+        +tasks_by_pet() dict
+        +add_task(pet_name: str, task: Task) None
+        +remove_task(pet_name: str, title: str) None
+        +mark_task_complete(pet_name: str, title: str) Task
+        +reset_day() None
+        +summary() str
+        +build_plan(day: date, pets: list~Pet~) DailyPlan
+        -sort_tasks(occurrences) list
         -fits_in_time(task: Task, remaining: int) bool
+        -earliest_start(occurrence) int
+        -find_slot(earliest: int, duration: int, booked) int
     }
 
     class DailyPlan {
-        +Pet pet
+        +Owner owner
+        +date day
         +list~ScheduledTask~ scheduled
-        +list~Task~ skipped
+        +list~SkippedTask~ skipped
         +total_minutes() int
+        +for_pet(pet_name: str) list~ScheduledTask~
         +explain() str
     }
 
     class ScheduledTask {
+        +Pet pet
         +Task task
-        +str start_time
-        +str end_time
+        +time start_time
+        +time end_time
+        +str reason
+        +duration_minutes() int
+    }
+
+    class SkippedTask {
+        +Pet pet
+        +Task task
         +str reason
     }
 
-    Owner "1" o-- "1..*" Pet : owns
+    Owner "1" o-- "0..*" Pet : owns
     Pet "1" *-- "0..*" Task : has
     Task --> Priority : uses
     Scheduler --> Owner : reads constraints from
     Scheduler ..> DailyPlan : creates
+    DailyPlan --> Owner : belongs to
     DailyPlan "1" *-- "0..*" ScheduledTask : contains
+    DailyPlan "1" *-- "0..*" SkippedTask : contains
     ScheduledTask --> Task : wraps
+    ScheduledTask --> Pet : for
+    SkippedTask --> Task : wraps
+    SkippedTask --> Pet : for
