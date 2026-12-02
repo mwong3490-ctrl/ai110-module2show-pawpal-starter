@@ -35,7 +35,7 @@ I updated `diagrams/uml.mmd` to match these changes.
 
 - What constraints does your scheduler consider (for example: time, priority, preferences)?
 - How did you decide which constraints mattered most?
-
+My constraints prioritized time above all the other categories this resulted in less accurate results for some test and I had to rerun the tests. I decided based on what I thought a user would want the most
 **b. Tradeoffs**
 
 - Describe one tradeoff your scheduler makes.
@@ -49,12 +49,12 @@ The algorithm is less readable for humans but it's faster I think it's reasonabl
 
 - How did you use AI tools during this project (for example: design brainstorming, debugging, refactoring)?
 - What kinds of prompts or questions were most helpful?
-
+I used AI to refactor and help brainstorm the design
 **b. Judgment and verification**
 
 - Describe one moment where you did not accept an AI suggestion as-is.
 - How did you evaluate or verify what the AI suggested?
-
+The AI made a suggestion that went against the design philosophy I was working with I evaluated the decision by trying to think about how it would affect the codes reflection of my goals
 ---
 
 ## 4. Testing and Verification
@@ -63,12 +63,12 @@ The algorithm is less readable for humans but it's faster I think it's reasonabl
 
 - What behaviors did you test?
 - Why were these tests important?
-
+Basic operations and sorting by time are important because basic operations make sure the program works and I wanted time to be prioritized
 **b. Confidence**
 
 - How confident are you that your scheduler works correctly?
 - What edge cases would you test next if you had more time?
-
+I'm confident that the scheduler works properly. I would probably test if someone missed a task if I had more time
 ---
 
 ## 5. Reflection
@@ -76,11 +76,12 @@ The algorithm is less readable for humans but it's faster I think it's reasonabl
 **a. What went well**
 
 - What part of this project are you most satisfied with?
-
+The scheduler works
 **b. What you would improve**
 
 - If you had another iteration, what would you improve or redesign?
-
+I would probably try to improve the UI and accuracy
 **c. Key takeaway**
 
 - What is one important thing you learned about designing systems or working with AI on this project?
+One important thing I learned about designing systems was about how important it is to make sure the components of the system mesh together and don't impede each other
