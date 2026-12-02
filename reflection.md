@@ -41,7 +41,7 @@ I updated `diagrams/uml.mmd` to match these changes.
 - Describe one tradeoff your scheduler makes.
 - Why is that tradeoff reasonable for this scenario?
 
----
+The algorithm is less readable for humans but it's faster I think it's reasonable for this scenario because it makes it more convenient for the user
 
 ## 3. AI Collaboration
 
