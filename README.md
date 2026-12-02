@@ -62,18 +62,36 @@ Total: 100 of 180 available minutes
 
 ## 🧪 Testing PawPal+
 
+Run the full test suite from the project root:
+
 ```bash
-# Run the full test suite:
-pytest
-
-# Run with coverage:
-pytest --cov
+python -m pytest
 ```
 
-Sample test output:
+The suite has 82 tests across four files. Every test uses a fixed date instead of `date.today()`, so the results don't change if a run crosses midnight.
+
+| File | What it covers |
+|------|----------------|
+| [`tests/test_pawpal.py`](tests/test_pawpal.py) | Core checks: marking tasks complete, adding tasks, **sorting** (chronological order, midnight first, flexible tasks last, input not modified), **recurrence** (completing a daily task creates a new task due the next day, no duplicate on double completion, year rollover, one-off tasks don't recur), and **conflict detection** (same-time tasks flagged for the same or different pets, back-to-back tasks not flagged, double-booked schedules flagged) |
+| [`tests/test_features.py`](tests/test_features.py) | Filtering by pet and completion status, weekly recurrence and overdue tasks, keeping only the latest completed record, plus more sorting and conflict cases |
+| [`tests/test_conflicts.py`](tests/test_conflicts.py) | Overlap detection details: partial overlaps, every overlapping pair reported, input order, and bad times or slots turning into warnings instead of crashes |
+| [`tests/test_scheduler.py`](tests/test_scheduler.py) | Plan building: priority vs. preferred times, time budget, spacing out repeated tasks during the day, and per-occurrence completion across days |
+
+Output of a successful run:
 
 ```
-# Paste your pytest output here
+============================= test session starts =============================
+platform win32 -- Python 3.13.6, pytest-9.2.0, pluggy-1.7.0
+rootdir: C:\Users\Matthew Wong\Downloads\ai110-module2show-pawpal-starter
+plugins: anyio-4.16.0
+collected 82 items
+
+tests\test_conflicts.py ...............                                  [ 18%]
+tests\test_features.py ....................................              [ 62%]
+tests\test_pawpal.py .................                                   [ 82%]
+tests\test_scheduler.py ..............                                   [100%]
+
+============================= 82 passed in 0.13s ==============================
 ```
 
 ## 📐 Smarter Scheduling

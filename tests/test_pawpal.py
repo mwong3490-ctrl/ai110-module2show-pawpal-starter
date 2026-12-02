@@ -23,11 +23,11 @@ def make_scheduler(*pets):
 
 def test_mark_complete_changes_status():
     task = Task(title="Morning walk", duration_minutes=30, priority=Priority.HIGH)
-    assert task.completed is False
+    assert task.is_complete(DAY) is False
 
-    task.mark_complete()
+    task.mark_complete(DAY)
 
-    assert task.completed is True
+    assert task.is_complete(DAY) is True
 
 
 def test_add_task_increases_pet_task_count():
