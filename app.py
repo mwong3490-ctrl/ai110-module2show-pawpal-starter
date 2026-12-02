@@ -40,87 +40,141 @@ At minimum, your system should:
 
 st.divider()
 
-st.subheader("Quick Demo Inputs (UI only)")
-owner_name = st.text_input("Owner name", value="Jordan")
-pet_name = st.text_input("Pet name", value="Mochi")
-species = st.selectbox("Species", ["dog", "cat", "other"])
-available_minutes = st.number_input(
-    "Time available today (minutes)", min_value=0, max_value=720, value=120
-)
+PRIORITY_MAP = {"low": Priority.LOW, "medium": Priority.MEDIUM, "high": Priority.HIGH}
 
-st.markdown("### Tasks")
-st.caption("Add a few tasks. They feed into the scheduler below.")
+# The Owner (with its pets and their tasks) lives in session_state so it
+# survives Streamlit's top-to-bottom rerun on every interaction.
+if "owner" not in st.session_state:
+    st.session_state.owner = Owner(name="Jordan", available_minutes=120)
+if "plan" not in st.session_state:
+    st.session_state.plan = None
 
-if "tasks" not in st.session_state:
-    st.session_state.tasks = []
+owner: Owner = st.session_state.owner
+scheduler = Scheduler(owner)
 
-col1, col2, col3 = st.columns(3)
-with col1:
-    task_title = st.text_input("Task title", value="Morning walk")
-with col2:
-    duration = st.number_input("Duration (minutes)", min_value=1, max_value=240, value=20)
-with col3:
-    priority = st.selectbox("Priority", ["low", "medium", "high"], index=2)
+# --- Owner -----------------------------------------------------------------
+st.subheader("Owner")
+owner.name = st.text_input("Owner name", value=owner.name) or "Owner"
+minutes = int(st.number_input(
+    "Time available today (minutes)", min_value=0, max_value=720,
+    value=owner.available_minutes,
+))
+if minutes != owner.available_minutes:
+    owner.available_minutes = minutes
+    st.session_state.plan = None  # old plan used the old time budget
 
-if st.button("Add task"):
-    title = task_title.strip()
-    if not title:
-        st.error("Task title can't be empty.")
-    elif any(t["title"] == title for t in st.session_state.tasks):
-        st.error(f"There is already a task titled '{title}'.")
+# --- Add a pet ---------------------------------------------------------------
+st.subheader("Add a Pet")
+pcol1, pcol2, pcol3 = st.columns(3)
+with pcol1:
+    new_pet_name = st.text_input("Pet name", value="Mochi")
+with pcol2:
+    new_species = st.selectbox("Species", ["dog", "cat", "other"])
+with pcol3:
+    new_age = st.number_input("Age (years)", min_value=0, max_value=40, value=3)
+
+if st.button("Add pet"):
+    name = new_pet_name.strip()
+    if not name:
+        st.error("Pet name can't be empty.")
     else:
-        st.session_state.tasks.append(
-            {"title": title, "duration_minutes": int(duration), "priority": priority}
-        )
+        try:
+            owner.add_pet(Pet(name=name, species=new_species, age=int(new_age)))
+            st.session_state.plan = None
+            st.success(f"Added {name}.")
+        except ValueError as err:
+            st.error(str(err))
 
-if st.session_state.tasks:
-    st.write("Current tasks:")
-    st.table(st.session_state.tasks)
+if owner.pets:
+    st.table([
+        {"Pet": p.name, "Species": p.species, "Age": p.age, "Tasks": len(p.tasks)}
+        for p in owner.pets
+    ])
 else:
-    st.info("No tasks yet. Add one above.")
+    st.info("No pets yet. Add one above.")
 
 st.divider()
 
-st.subheader("Build Schedule")
-st.caption("Builds today's plan from the owner, pet and tasks above.")
+# --- Schedule a task -------------------------------------------------------
+st.subheader("Schedule a Task")
 
-PRIORITY_MAP = {"low": Priority.LOW, "medium": Priority.MEDIUM, "high": Priority.HIGH}
+if not owner.pets:
+    st.caption("Add a pet first, then give it tasks.")
+else:
+    task_pet = st.selectbox("For pet", [p.name for p in owner.pets])
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        task_title = st.text_input("Task title", value="Morning walk")
+    with col2:
+        duration = st.number_input("Duration (minutes)", min_value=1, max_value=240, value=20)
+    with col3:
+        priority = st.selectbox("Priority", ["low", "medium", "high"], index=2)
+
+    if st.button("Add task"):
+        title = task_title.strip()
+        if not title:
+            st.error("Task title can't be empty.")
+        else:
+            try:
+                scheduler.add_task(task_pet, Task(
+                    title=title,
+                    duration_minutes=int(duration),
+                    priority=PRIORITY_MAP[priority],
+                ))
+                st.session_state.plan = None
+                st.success(f"Added '{title}' for {task_pet}.")
+            except ValueError as err:
+                st.error(str(err))
+
+    all_tasks = scheduler.sort_by_priority(scheduler.get_tasks())
+    if all_tasks:
+        st.write("Current tasks:")
+        st.table([
+            {
+                "Pet": pet.name,
+                "Task": task.title,
+                "Minutes": task.duration_minutes,
+                "Priority": task.priority.name.lower(),
+                "Status": "done" if task.completed else "pending",
+            }
+            for pet, task in all_tasks
+        ])
+    else:
+        st.info("No tasks yet. Add one above.")
+
+st.divider()
+
+# --- Build schedule --------------------------------------------------------
+st.subheader("Build Schedule")
+st.caption("Builds one shared plan for today across all of the owner's pets.")
 
 if st.button("Generate schedule"):
-    if not st.session_state.tasks:
+    if not scheduler.get_tasks():
         st.warning("Add at least one task first.")
     else:
-        owner = Owner(name=owner_name or "Owner", available_minutes=int(available_minutes))
-        pet = Pet(name=pet_name or "Pet", species=species)
-        for t in st.session_state.tasks:
-            pet.add_task(Task(
-                title=t["title"],
-                duration_minutes=t["duration_minutes"],
-                priority=PRIORITY_MAP[t["priority"]],
-            ))
-        owner.add_pet(pet)
+        st.session_state.plan = scheduler.build_plan()
 
-        plan = Scheduler(owner).build_plan()
-
-        st.success(
-            f"Scheduled {len(plan.scheduled)} task(s) using "
-            f"{plan.total_minutes()} of {owner.available_minutes} minutes."
-        )
-        if plan.scheduled:
-            st.table([
-                {
-                    "Time": f"{item.start_time:%H:%M}-{item.end_time:%H:%M}",
-                    "Pet": item.pet.name,
-                    "Task": item.task.title,
-                    "Why": item.reason,
-                }
-                for item in plan.scheduled
-            ])
-        if plan.skipped:
-            st.markdown("**Skipped**")
-            st.table([
-                {"Pet": item.pet.name, "Task": item.task.title, "Reason": item.reason}
-                for item in plan.skipped
-            ])
-        with st.expander("Full explanation"):
-            st.text(plan.explain())
+plan = st.session_state.plan
+if plan is not None:
+    st.success(
+        f"Scheduled {len(plan.scheduled)} task(s) using "
+        f"{plan.total_minutes()} of {plan.owner.available_minutes} minutes."
+    )
+    if plan.scheduled:
+        st.table([
+            {
+                "Time": f"{item.start_time:%H:%M}-{item.end_time:%H:%M}",
+                "Pet": item.pet.name,
+                "Task": item.task.title,
+                "Why": item.reason,
+            }
+            for item in plan.scheduled
+        ])
+    if plan.skipped:
+        st.markdown("**Skipped**")
+        st.table([
+            {"Pet": item.pet.name, "Task": item.task.title, "Reason": item.reason}
+            for item in plan.skipped
+        ])
+    with st.expander("Full explanation"):
+        st.text(plan.explain())
